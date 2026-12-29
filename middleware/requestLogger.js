@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { trace } from "@opentelemetry/api";
 
 const SKIP_PATHS = new Set(["/health", "/metrics"]);
 
@@ -26,11 +27,15 @@ export const requestLogger = (req, res, next) => {
       (typeof forwardedFor === "string" ? forwardedFor.split(",")[0].trim() : undefined) ||
       req.ip;
 
+    const activeSpan = trace.getActiveSpan();
+    const spanCtx = activeSpan?.spanContext();
+
     const entry = {
       timestamp: new Date().toISOString(),
       level,
       type: "http_request",
       requestId,
+      ...(spanCtx ? { trace_id: spanCtx.traceId, span_id: spanCtx.spanId } : {}),
       method: req.method,
       path: req.path,
       route,

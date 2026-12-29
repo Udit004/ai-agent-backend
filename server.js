@@ -1,11 +1,14 @@
+import "dotenv/config";
+import "./observability/otel.js";
+import http from "node:http";
 import express from "express";
 import cors from "cors";
-import dotenv from "dotenv";
 import mongoose from "mongoose";
-import client from "prom-client";
-
-// Load env variables
-dotenv.config();
+import {
+  register,
+  httpRequestsTotal,
+  httpRequestDurationSeconds,
+} from "./observability/metrics.js";
 
 // Import Routes
 import authRoutes from "./routes/auth.routes.js";
@@ -13,6 +16,7 @@ import aiRoutes from "./routes/ai.routes.js";
 import publicRoutes from "./routes/public.routes.js";
 import { authMiddleware } from "./middleware/auth.middleware.js";
 import { requestLogger } from "./middleware/requestLogger.js";
+import { initPublicChatSocket } from "./sockets/publicChat.socket.js";
 
 // MongoDB Connection
 const connectDB = async () => {
@@ -30,25 +34,6 @@ connectDB();
 // Create Express App
 const app = express();
 app.set("trust proxy", 1);
-
-// Prometheus Metrics
-const register = new client.Registry();
-client.collectDefaultMetrics({ register });
-
-const httpRequestsTotal = new client.Counter({
-  name: "http_requests_total",
-  help: "Total number of HTTP requests",
-  labelNames: ["method", "route", "status_code"],
-  registers: [register],
-});
-
-const httpRequestDurationSeconds = new client.Histogram({
-  name: "http_request_duration_seconds",
-  help: "Duration of HTTP requests in seconds",
-  labelNames: ["method", "route", "status_code"],
-  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5],
-  registers: [register],
-});
 
 app.use((req, res, next) => {
   if (req.path === "/metrics") return next();
@@ -70,14 +55,16 @@ app.use(requestLogger);
 
 // Middlewares
 // Configure CORS for frontend domain
+const allowedOrigins = [
+  "https://udittiwari.in",
+  "https://www.udittiwari.in",
+  "https://uditportfolio-six.vercel.app",
+  "http://localhost:3000",
+];
+
 app.use(
   cors({
-    origin: [
-      "https://udittiwari.in",
-      "https://www.udittiwari.in",
-      "https://uditportfolio-six.vercel.app",
-      "http://localhost:3000",
-    ],
+    origin: allowedOrigins,
     credentials: true,
     methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
@@ -121,9 +108,11 @@ app.get("/metrics", async (req, res) => {
   }
 });
 
-// Start Server - Use dynamic PORT for cloud platforms
+// Start HTTP + Socket.IO Server - Use dynamic PORT for cloud platforms
 const PORT = process.env.PORT || 5000;
+const httpServer = http.createServer(app);
+initPublicChatSocket(httpServer, allowedOrigins);
 
-app.listen(PORT, "0.0.0.0", () => {
+httpServer.listen(PORT, "0.0.0.0", () => {
   console.log(`🚀 Server running on port ${PORT}`);
 });
