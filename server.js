@@ -12,6 +12,7 @@ import authRoutes from "./routes/auth.routes.js";
 import aiRoutes from "./routes/ai.routes.js";
 import publicRoutes from "./routes/public.routes.js";
 import { authMiddleware } from "./middleware/auth.middleware.js";
+import { requestLogger } from "./middleware/requestLogger.js";
 
 // MongoDB Connection
 const connectDB = async () => {
@@ -28,6 +29,7 @@ connectDB();
 
 // Create Express App
 const app = express();
+app.set("trust proxy", 1);
 
 // Prometheus Metrics
 const register = new client.Registry();
@@ -63,6 +65,8 @@ app.use((req, res, next) => {
   });
   next();
 });
+
+app.use(requestLogger);
 
 // Middlewares
 // Configure CORS for frontend domain
