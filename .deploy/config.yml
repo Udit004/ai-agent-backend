@@ -1,0 +1,11 @@
+app_name: agentic-ai-backend
+namespace: agentic-ai
+container_name: agentic-ai-backend
+container_port: 5000
+image_repository: ghcr.io/udit004/ai-agent-backend
+secret_name: agentic-ai-backend-env
+encrypted_env_file: .deploy/app.env.age
+deployment_name: agentic-ai-backend
+service_name: agentic-ai-backend
+service_type: ClusterIP
+service_port: 80

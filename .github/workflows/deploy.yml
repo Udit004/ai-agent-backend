@@ -1,0 +1,105 @@
+name: Build and Deploy to HomeShip k3s
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: deploy-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/udit004/ai-agent-backend:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build-and-push
+    runs-on: [self-hosted, Linux, X64, ai-agent]
+    permissions:
+      contents: read
+    env:
+      AGE_KEY_FILE: ${{ vars.AGE_KEY_FILE }}
+      KUBECONFIG: /home/vivekk/.kube/config
+      NAMESPACE: agentic-ai
+      DEPLOYMENT_NAME: agentic-ai-backend
+      SECRET_NAME: agentic-ai-backend-env
+      ENCRYPTED_ENV_FILE: .deploy/app.env.age
+      IMAGE_TAG: ${{ github.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Preflight checks and deploy to k3s
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          TMP_DIR="$(mktemp -d)"
+          chmod 700 "$TMP_DIR"
+          trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+
+          # Verify required tools and key file
+          command -v age >/dev/null 2>&1 || { echo "age CLI not found"; exit 1; }
+          command -v kubectl >/dev/null 2>&1 || { echo "kubectl not found"; exit 1; }
+          if [[ -z "${AGE_KEY_FILE:-}" || ! -r "$AGE_KEY_FILE" ]]; then
+            echo "AGE_KEY_FILE is unset or not readable"
+            exit 1
+          fi
+
+          # Namespace-scoped RBAC & cluster connectivity checks
+          kubectl get --raw=/version >/dev/null
+          kubectl get deployments --namespace "$NAMESPACE" >/dev/null
+
+          # Decrypt .deploy/app.env.age and compute hash without printing secrets
+          age -d -i "$AGE_KEY_FILE" -o "$TMP_DIR/app.env" "$ENCRYPTED_ENV_FILE"
+          chmod 600 "$TMP_DIR/app.env"
+          ENV_HASH="$(sha256sum "$TMP_DIR/app.env" | awk '{print $1}')"
+
+          # Apply Kubernetes Secret silently and remove plaintext immediately
+          kubectl create secret generic "$SECRET_NAME" \
+            --namespace "$NAMESPACE" \
+            --from-env-file="$TMP_DIR/app.env" \
+            --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+          rm -rf "$TMP_DIR"
+
+          # Apply Deployment with immutable image tag and Service
+          sed "s|IMAGE_TAG|${IMAGE_TAG}|g" k8s/deployment.yml | kubectl apply -f -
+          kubectl apply -f k8s/service.yml
+
+          # Trigger rolling restart when secret values change
+          kubectl patch deployment "$DEPLOYMENT_NAME" \
+            --namespace "$NAMESPACE" \
+            --type=merge \
+            -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"homeship.dev/env-sha256\":\"${ENV_HASH}\"}}}}}"
+
+          # Wait for rollout and show status
+          kubectl rollout status deployment/"$DEPLOYMENT_NAME" --namespace "$NAMESPACE" --timeout=180s
+          kubectl get deployment,pods,svc --namespace "$NAMESPACE"

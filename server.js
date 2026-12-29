@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import mongoose from "mongoose";
+import client from "prom-client";
 
 // Load env variables
 dotenv.config();
@@ -27,6 +28,41 @@ connectDB();
 
 // Create Express App
 const app = express();
+
+// Prometheus Metrics
+const register = new client.Registry();
+client.collectDefaultMetrics({ register });
+
+const httpRequestsTotal = new client.Counter({
+  name: "http_requests_total",
+  help: "Total number of HTTP requests",
+  labelNames: ["method", "route", "status_code"],
+  registers: [register],
+});
+
+const httpRequestDurationSeconds = new client.Histogram({
+  name: "http_request_duration_seconds",
+  help: "Duration of HTTP requests in seconds",
+  labelNames: ["method", "route", "status_code"],
+  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5],
+  registers: [register],
+});
+
+app.use((req, res, next) => {
+  if (req.path === "/metrics") return next();
+  const end = httpRequestDurationSeconds.startTimer();
+  res.on("finish", () => {
+    const route = req.route?.path ? `${req.baseUrl || ""}${req.route.path}` : "unmatched";
+    const labels = {
+      method: req.method,
+      route,
+      status_code: String(res.statusCode),
+    };
+    httpRequestsTotal.inc(labels);
+    end(labels);
+  });
+  next();
+});
 
 // Middlewares
 // Configure CORS for frontend domain
@@ -61,6 +97,16 @@ app.get("/health", (req, res) => {
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
   });
+});
+
+// Prometheus metrics endpoint (internal cluster access only)
+app.get("/metrics", async (req, res) => {
+  try {
+    res.set("Content-Type", register.contentType);
+    res.end(await register.metrics());
+  } catch (error) {
+    res.status(500).end(error.message);
+  }
 });
 
 // Start Server - Use dynamic PORT for cloud platforms
