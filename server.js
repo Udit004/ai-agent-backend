@@ -94,14 +94,17 @@ app.get("/", (req, res) => {
   res.send("Agentic AI Backend Running...");
 });
 
-// Health check endpoint
-app.get("/health", (req, res) => {
+// Health and status endpoints
+const healthHandler = (req, res) => {
   res.status(200).json({
     status: "ok",
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
   });
-});
+};
+
+app.get("/health", healthHandler);
+app.get("/api/status", healthHandler);
 
 // Prometheus metrics endpoint (internal cluster access only)
 app.get("/metrics", async (req, res) => {
