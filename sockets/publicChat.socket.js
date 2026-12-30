@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { Server } from "socket.io";
 import { streamPortfolioChat, mapPortfolioError } from "../ai/services/public.service.js";
+import { conversationManager } from "../ai/memory/conversationMemory.js";
 import { socketConnectionsActive, socketMessagesTotal } from "../observability/metrics.js";
 
 const MAX_MESSAGE_LENGTH = 2000;
@@ -22,6 +23,7 @@ export const initPublicChatSocket = (httpServer, allowedOrigins) => {
     socketConnectionsActive.inc();
     socket.on("disconnect", () => {
       socketConnectionsActive.dec();
+      conversationManager.clearHistory(socket.id).catch(() => {});
     });
 
     socket.on("chat:message", async (payload = {}) => {
@@ -49,12 +51,17 @@ export const initPublicChatSocket = (httpServer, allowedOrigins) => {
       }
 
       const startNs = process.hrtime.bigint();
+      const sessionId = payload.sessionId || socket.id;
       socket.emit("chat:start", { requestId });
 
       try {
-        const fullResponse = await streamPortfolioChat(message, (chunk) => {
-          socket.emit("chat:chunk", { requestId, chunk });
-        });
+        const fullResponse = await streamPortfolioChat(
+          message,
+          (chunk) => {
+            socket.emit("chat:chunk", { requestId, chunk });
+          },
+          sessionId
+        );
 
         socketMessagesTotal.inc({ status: "ok" });
         socket.emit("chat:done", { requestId, response: fullResponse });

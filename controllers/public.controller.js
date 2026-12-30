@@ -20,7 +20,8 @@ export const portfolioChatController = async (req, res) => {
             });
         }
         
-        const aiResponse = await runPortfolioChat(message);
+        const sessionId = req.body.sessionId;
+        const aiResponse = await runPortfolioChat(message, sessionId);
         return res.status(200).json({ response: aiResponse });
     } catch (error) {
         console.error('Portfolio chat controller error:', error);
