@@ -1,29 +1,22 @@
 import crypto from "node:crypto";
 import { Server } from "socket.io";
-import { streamPortfolioChat, mapPortfolioError } from "../ai/services/public.service.js";
+import {
+  streamPortfolioChat,
+  mapPortfolioError,
+  streamPritikaPortfolioChat,
+  mapPritikaPortfolioError,
+} from "../ai/services/public.service.js";
 import { conversationManager } from "../ai/memory/conversationMemory.js";
 import { socketConnectionsActive, socketMessagesTotal } from "../observability/metrics.js";
 
 const MAX_MESSAGE_LENGTH = 2000;
 
-/**
- * Initialize public Socket.IO server for streaming portfolio chat responses.
- * No authentication required.
- */
-export const initPublicChatSocket = (httpServer, allowedOrigins) => {
-  const io = new Server(httpServer, {
-    cors: {
-      origin: allowedOrigins,
-      credentials: true,
-      methods: ["GET", "POST"],
-    },
-  });
-
-  io.on("connection", (socket) => {
+function registerPortfolioChatNamespace(namespace, { sessionPrefix, streamChat, mapError, logType }) {
+  namespace.on("connection", (socket) => {
     socketConnectionsActive.inc();
     socket.on("disconnect", () => {
       socketConnectionsActive.dec();
-      conversationManager.clearHistory(socket.id).catch(() => {});
+      conversationManager.clearHistory(`${sessionPrefix}:${socket.id}`).catch(() => {});
     });
 
     socket.on("chat:message", async (payload = {}) => {
@@ -55,7 +48,7 @@ export const initPublicChatSocket = (httpServer, allowedOrigins) => {
       socket.emit("chat:start", { requestId });
 
       try {
-        const fullResponse = await streamPortfolioChat(
+        const fullResponse = await streamChat(
           message,
           (chunk) => {
             socket.emit("chat:chunk", { requestId, chunk });
@@ -71,7 +64,7 @@ export const initPublicChatSocket = (httpServer, allowedOrigins) => {
           JSON.stringify({
             timestamp: new Date().toISOString(),
             level: "info",
-            type: "socket_chat",
+            type: logType,
             requestId,
             socketId: socket.id,
             durationMs,
@@ -79,14 +72,44 @@ export const initPublicChatSocket = (httpServer, allowedOrigins) => {
         );
       } catch (error) {
         socketMessagesTotal.inc({ status: "error" });
-        console.error("Portfolio socket chat error:", error);
+        console.error(`${logType} error:`, error);
         socket.emit("chat:error", {
           requestId,
           error: "Stream failed",
-          response: mapPortfolioError(error),
+          response: mapError(error),
         });
       }
     });
+  });
+}
+
+/**
+ * Initialize public Socket.IO server for streaming portfolio chat responses.
+ * No authentication required.
+ * - Default namespace "/" -> Udit Kumar Tiwari portfolio
+ * - Namespace "/pritika" -> Pritika Kumari portfolio
+ */
+export const initPublicChatSocket = (httpServer, allowedOrigins) => {
+  const io = new Server(httpServer, {
+    cors: {
+      origin: allowedOrigins,
+      credentials: true,
+      methods: ["GET", "POST"],
+    },
+  });
+
+  registerPortfolioChatNamespace(io, {
+    sessionPrefix: "udit",
+    streamChat: streamPortfolioChat,
+    mapError: mapPortfolioError,
+    logType: "socket_chat",
+  });
+
+  registerPortfolioChatNamespace(io.of("/pritika"), {
+    sessionPrefix: "pritika",
+    streamChat: streamPritikaPortfolioChat,
+    mapError: mapPritikaPortfolioError,
+    logType: "pritika_socket_chat",
   });
 
   return io;

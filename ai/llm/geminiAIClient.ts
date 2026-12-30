@@ -4,6 +4,9 @@ import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import type { LanguageModel } from "ai";
 import { modelConfig } from "./modelConfig.js";
 
+// Keep LangSmith REST tracing active even when OTEL_ENABLED=true is used for Tempo.
+process.env.LANGSMITH_TRACING_MODE ||= "langsmith";
+
 export const { generateText, streamText } = wrapAISDK(ai);
 
 let cachedProvider: ReturnType<typeof createGoogleGenerativeAI> | null = null;

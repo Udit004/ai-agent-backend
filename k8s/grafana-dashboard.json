@@ -684,9 +684,9 @@
                       "kind": "DataQuery",
                       "spec": {
                         "exemplar": true,
-                        "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{namespace=~\"$namespace\", route!=\"/metrics\"}[5m])) by (route, le))",
+                        "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket{namespace=~\"$namespace\", route!=\"/metrics\"}[5m])) by (le))",
                         "interval": "",
-                        "legendFormat": "p99 {{route}}"
+                        "legendFormat": "p50"
                       },
                       "version": "v0"
                     },
@@ -705,13 +705,34 @@
                       "kind": "DataQuery",
                       "spec": {
                         "exemplar": true,
-                        "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{namespace=~\"$namespace\", route!=\"/metrics\"}[5m])) by (route, le))",
+                        "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{namespace=~\"$namespace\", route!=\"/metrics\"}[5m])) by (le))",
                         "interval": "",
-                        "legendFormat": "p95 {{route}}"
+                        "legendFormat": "p95"
                       },
                       "version": "v0"
                     },
                     "refId": "B"
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "query": {
+                      "datasource": {
+                        "name": "PBFA97CFB590B2093"
+                      },
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "spec": {
+                        "exemplar": true,
+                        "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{namespace=~\"$namespace\", route!=\"/metrics\"}[5m])) by (le))",
+                        "interval": "",
+                        "legendFormat": "p99"
+                      },
+                      "version": "v0"
+                    },
+                    "refId": "C"
                   }
                 }
               ],
@@ -722,7 +743,7 @@
           "description": "",
           "id": 7,
           "links": [],
-          "title": "HTTP Latency (p95 / p99)",
+          "title": "HTTP Latency (p50 / p95 / p99)",
           "vizConfig": {
             "group": "timeseries",
             "kind": "VizConfig",
@@ -936,7 +957,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "exemplar": true,
-                        "expr": "sum by(route) (http_requests_total{namespace=~\"$namespace\", status_code=~\"5.*\", route!=\"/metrics\"}) / clamp_min(sum by(route) (http_requests_total{namespace=~\"$namespace\", route!=\"/metrics\"}), 1e-9)",
+                        "expr": "(sum by(route) (http_requests_total{namespace=~\"$namespace\", status_code=~\"5.*\", route!=\"/metrics\"}) or (0 * sum by(route) (http_requests_total{namespace=~\"$namespace\", route!=\"/metrics\"}))) / clamp_min(sum by(route) (http_requests_total{namespace=~\"$namespace\", route!=\"/metrics\"}), 1e-9)",
                         "interval": "",
                         "legendFormat": "{{route}}"
                       },
@@ -1690,7 +1711,7 @@
                       "group": "loki",
                       "kind": "DataQuery",
                       "spec": {
-                        "expr": "sum by(level) (rate({instance=~\"$namespace/.*\"} | json | level != \"\" |= \"$log_keyword\" [$__rate_interval]))",
+                        "expr": "sum by(level) (rate({instance=~\"$namespace/.*\"} | json | level != \"\" |= \"$log_keyword\" [5m]))",
                         "legendFormat": "{{level}}",
                         "queryType": "range"
                       },
@@ -2048,7 +2069,7 @@
           "links": [],
           "title": "Recent Traces (agentic-ai-backend)",
           "vizConfig": {
-            "group": "table",
+            "group": "traces",
             "kind": "VizConfig",
             "spec": {
               "fieldConfig": {
@@ -2056,8 +2077,10 @@
                 "overrides": []
               },
               "options": {
-                "cellHeight": "sm",
-                "showHeader": true
+                "spanFilters": {
+                  "criticalPathOnly": false,
+                  "matchesOnly": false
+                }
               }
             },
             "version": "13.4.0"

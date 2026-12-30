@@ -59,6 +59,7 @@ const allowedOrigins = [
   "https://udittiwari.in",
   "https://www.udittiwari.in",
   "https://uditportfolio-six.vercel.app",
+  "https://pritikakumari.vercel.app",
   "http://localhost:3000",
 ];
 
