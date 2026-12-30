@@ -3,11 +3,12 @@ import {
     portfolioChatController,
     pritikaPortfolioChatController,
 } from '../controllers/public.controller.js';
+import { aiRateLimiter } from '../middleware/rateLimiter.js';
 
 const router = express.Router();
 
-// Public chat endpoints (no auth required)
-router.post('/chat', portfolioChatController);
-router.post('/pritika/chat', pritikaPortfolioChatController);
+// Public chat endpoints (rate-limited, no auth required)
+router.post('/chat', aiRateLimiter, portfolioChatController);
+router.post('/pritika/chat', aiRateLimiter, pritikaPortfolioChatController);
 
 export default router;

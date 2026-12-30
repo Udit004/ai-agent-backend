@@ -1,16 +1,8 @@
-import {
-  generateText,
-  streamText,
-  getGeminiModel,
-} from "../llm/geminiAIClient.js";
 import { modelConfig } from "../llm/modelConfig.js";
 import { conversationManager } from "../memory/conversationMemory.js";
 import { portfolioRagIndex, type PortfolioRagEngine } from "../rag/portfolioRag.js";
 import { pritikaRagIndex } from "../rag/pritikaRag.js";
-import {
-  checkPromptSafety,
-  getSafeRefusalMessage,
-} from "../security/safetyGuard.js";
+import { generateGuardedStream } from "../security/generate.js";
 import {
   llmRequestsTotal,
   llmRequestDurationSeconds,
@@ -24,6 +16,11 @@ interface PortfolioServiceOptions {
   fallbackEmail: string;
 }
 
+export interface PortfolioChatCallOptions {
+  abortSignal?: AbortSignal;
+  fileText?: string;
+}
+
 export const mapPortfolioError = (
   error: unknown,
   ownerName: string = "Udit",
@@ -32,13 +29,7 @@ export const mapPortfolioError = (
   const message = error instanceof Error ? error.message : String(error ?? "");
 
   if (message.includes("API key")) {
-    return "API configuration issue. Please contact the developer to fix the API setup.";
-  }
-  if (message.includes("403")) {
-    return "API access issue. The API key might need proper permissions or billing setup.";
-  }
-  if (message.includes("404")) {
-    return "API endpoint issue. The service might be temporarily unavailable.";
+    return "Service configuration issue. Please try again later.";
   }
   if (message.includes("429")) {
     return "Rate limit exceeded. Please try again later.";
@@ -52,144 +43,21 @@ export const mapPortfolioError = (
 function createPortfolioChatService(options: PortfolioServiceOptions) {
   const { ragEngine, sessionPrefix, ownerName, functionPrefix, fallbackEmail } =
     options;
-  const refusalMessage = getSafeRefusalMessage(ownerName);
 
   const scopeSessionId = (sessionId?: string) =>
     sessionId ? `${sessionPrefix}:${sessionId}` : undefined;
 
-  const runChat = async (
-    message: string,
-    sessionId?: string
-  ): Promise<string> => {
-    const endTimer = llmRequestDurationSeconds.startTimer({
-      provider: "google",
-      model: modelConfig.model,
-      operation: "invoke",
-    });
-
-    const scopedSessionId = scopeSessionId(sessionId);
-
-    try {
-      const history = scopedSessionId
-        ? await conversationManager.getRecentHistory(scopedSessionId, 6)
-        : [];
-
-      if (history.length === 0) {
-        const cached = ragEngine.getCachedResponse(message);
-        if (cached) {
-          llmRequestsTotal.inc({
-            provider: "google",
-            model: modelConfig.model,
-            operation: "invoke",
-            status: "cache_hit",
-          });
-          endTimer();
-          if (scopedSessionId) {
-            await Promise.all([
-              conversationManager.addMessage(scopedSessionId, "user", message),
-              conversationManager.addMessage(
-                scopedSessionId,
-                "assistant",
-                cached
-              ),
-            ]);
-          }
-          return cached;
-        }
-      }
-
-      const { systemPrompt } = ragEngine.buildSystemPrompt(message, history);
-      const generationAbort = new AbortController();
-
-      const safetyPromise = checkPromptSafety(message).then((safety) => {
-        if (!safety.safe) {
-          generationAbort.abort();
-        }
-        return safety;
-      });
-
-      const generationPromise = generateText({
-        model: getGeminiModel(),
-        system: systemPrompt,
-        messages: [...history, { role: "user", content: message }],
-        temperature: modelConfig.temperature,
-        maxOutputTokens: Math.min(modelConfig.maxOutputTokens, 1024),
-        abortSignal: generationAbort.signal,
-        providerOptions: {
-          google: {
-            thinkingConfig: { thinkingBudget: 0 },
-          },
-        },
-        experimental_telemetry: {
-          isEnabled: true,
-          functionId: functionPrefix,
-        },
-      }).catch((err) => {
-        if (generationAbort.signal.aborted) {
-          return null;
-        }
-        throw err;
-      });
-
-      const [safety, generation] = await Promise.all([
-        safetyPromise,
-        generationPromise,
-      ]);
-
-      if (!safety.safe) {
-        llmRequestsTotal.inc({
-          provider: "google",
-          model: modelConfig.model,
-          operation: "invoke",
-          status: "blocked",
-        });
-        endTimer();
-        return refusalMessage;
-      }
-
-      const text = generation?.text ?? "";
-
-      if (history.length === 0 && text) {
-        ragEngine.setCachedResponse(message, text);
-      }
-
-      if (scopedSessionId && text) {
-        await Promise.all([
-          conversationManager.addMessage(scopedSessionId, "user", message),
-          conversationManager.addMessage(scopedSessionId, "assistant", text),
-        ]);
-      }
-
-      llmRequestsTotal.inc({
-        provider: "google",
-        model: modelConfig.model,
-        operation: "invoke",
-        status: "ok",
-      });
-      endTimer();
-      return text;
-    } catch (error) {
-      llmRequestsTotal.inc({
-        provider: "google",
-        model: modelConfig.model,
-        operation: "invoke",
-        status: "error",
-      });
-      endTimer();
-      console.error(`Error in ${functionPrefix}:`, error);
-      return mapPortfolioError(error, ownerName, fallbackEmail);
-    }
-  };
-
-  const streamChat = async (
+  const executeChat = async (
+    operation: "invoke" | "stream",
     message: string,
     onChunk?: (chunk: string) => void,
-    sessionId?: string
+    sessionId?: string,
+    callOptions: PortfolioChatCallOptions = {}
   ): Promise<string> => {
     const endTimer = llmRequestDurationSeconds.startTimer({
       provider: "google",
       model: modelConfig.model,
-      operation: "stream",
+      operation,
     });
 
     const scopedSessionId = scopeSessionId(sessionId);
@@ -199,7 +67,7 @@ function createPortfolioChatService(options: PortfolioServiceOptions) {
         ? await conversationManager.getRecentHistory(scopedSessionId, 6)
         : [];
 
-      if (history.length === 0) {
+      if (history.length === 0 && !callOptions.fileText) {
         const cached = ragEngine.getCachedResponse(message);
         if (cached) {
           if (onChunk) {
@@ -218,7 +86,7 @@ function createPortfolioChatService(options: PortfolioServiceOptions) {
           llmRequestsTotal.inc({
             provider: "google",
             model: modelConfig.model,
-            operation: "stream",
+            operation,
             status: "cache_hit",
           });
           endTimer();
@@ -227,93 +95,51 @@ function createPortfolioChatService(options: PortfolioServiceOptions) {
       }
 
       const { systemPrompt } = ragEngine.buildSystemPrompt(message, history);
-      const streamAbort = new AbortController();
 
-      let safetyResolved = false;
-      let isSafe = true;
-      const bufferedChunks: string[] = [];
-
-      const safetyPromise = checkPromptSafety(message).then((safety) => {
-        safetyResolved = true;
-        isSafe = safety.safe;
-        if (!isSafe) {
-          streamAbort.abort();
-        } else if (onChunk && bufferedChunks.length > 0) {
-          for (const buffered of bufferedChunks) {
-            onChunk(buffered);
-          }
-          bufferedChunks.length = 0;
-        }
-        return safety;
+      const result = await generateGuardedStream({
+        message,
+        history,
+        systemPrompt,
+        ownerName,
+        fileText: callOptions.fileText,
+        onChunk,
+        abortSignal: callOptions.abortSignal,
+        functionPrefix,
       });
 
-      const result = streamText({
-        model: getGeminiModel(),
-        system: systemPrompt,
-        messages: [...history, { role: "user", content: message }],
-        temperature: modelConfig.temperature,
-        maxOutputTokens: Math.min(modelConfig.maxOutputTokens, 1024),
-        abortSignal: streamAbort.signal,
-        providerOptions: {
-          google: {
-            thinkingConfig: { thinkingBudget: 0 },
-          },
-        },
-        experimental_telemetry: {
-          isEnabled: true,
-          functionId: `${functionPrefix}-stream`,
-        },
-      });
-
-      let fullResponse = "";
-
-      try {
-        for await (const text of result.textStream) {
-          if (!text) continue;
-          if (streamAbort.signal.aborted) break;
-
-          fullResponse += text;
-
-          if (safetyResolved) {
-            if (!isSafe) break;
-            if (onChunk) onChunk(text);
-          } else {
-            bufferedChunks.push(text);
-          }
-        }
-      } catch (streamErr) {
-        if (!streamAbort.signal.aborted) {
-          throw streamErr;
-        }
-      }
-
-      const safety = await safetyPromise;
-      if (!safety.safe) {
-        bufferedChunks.length = 0;
-        if (onChunk) {
-          onChunk(refusalMessage);
-        }
+      if (result.status === "aborted") {
         llmRequestsTotal.inc({
           provider: "google",
           model: modelConfig.model,
-          operation: "stream",
+          operation,
+          status: "aborted",
+        });
+        endTimer();
+        return "";
+      }
+
+      if (result.status === "blocked" || result.status === "filtered") {
+        llmRequestsTotal.inc({
+          provider: "google",
+          model: modelConfig.model,
+          operation,
           status: "blocked",
         });
         endTimer();
-        return refusalMessage;
+        return result.text;
       }
 
-      if (history.length === 0 && fullResponse) {
-        ragEngine.setCachedResponse(message, fullResponse);
+      if (history.length === 0 && !callOptions.fileText && result.text) {
+        ragEngine.setCachedResponse(message, result.text);
       }
 
-      if (scopedSessionId && fullResponse) {
+      if (scopedSessionId && result.text) {
         await Promise.all([
           conversationManager.addMessage(scopedSessionId, "user", message),
           conversationManager.addMessage(
             scopedSessionId,
             "assistant",
-            fullResponse
+            result.text
           ),
         ]);
       }
@@ -321,22 +147,39 @@ function createPortfolioChatService(options: PortfolioServiceOptions) {
       llmRequestsTotal.inc({
         provider: "google",
         model: modelConfig.model,
-        operation: "stream",
+        operation,
         status: "ok",
       });
       endTimer();
-      return fullResponse;
+      return result.text;
     } catch (error) {
       llmRequestsTotal.inc({
         provider: "google",
         model: modelConfig.model,
-        operation: "stream",
+        operation,
         status: "error",
       });
       endTimer();
+      if (operation === "invoke") {
+        console.error(`Error in ${functionPrefix}:`, error);
+        return mapPortfolioError(error, ownerName, fallbackEmail);
+      }
       throw error;
     }
   };
+
+  const runChat = (
+    message: string,
+    sessionId?: string,
+    callOptions?: PortfolioChatCallOptions
+  ) => executeChat("invoke", message, undefined, sessionId, callOptions);
+
+  const streamChat = (
+    message: string,
+    onChunk?: (chunk: string) => void,
+    sessionId?: string,
+    callOptions?: PortfolioChatCallOptions
+  ) => executeChat("stream", message, onChunk, sessionId, callOptions);
 
   const mapError = (error: unknown) =>
     mapPortfolioError(error, ownerName, fallbackEmail);
@@ -362,6 +205,7 @@ const pritikaPortfolioService = createPortfolioChatService({
 
 export const runPortfolioChat = uditPortfolioService.runChat;
 export const streamPortfolioChat = uditPortfolioService.streamChat;
+export const mapUditPortfolioError = uditPortfolioService.mapError;
 
 export const runPritikaPortfolioChat = pritikaPortfolioService.runChat;
 export const streamPritikaPortfolioChat = pritikaPortfolioService.streamChat;

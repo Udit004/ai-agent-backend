@@ -1,6 +1,6 @@
 export const modelConfig = {
   model: "gemini-2.5-flash",
-  safetyModel: "gemini-2.5-flash-lite",
+  safetyModel: "gemini-2.5-flash",
   temperature: 0.7,
   maxOutputTokens: 2048,
   systemPrompt:

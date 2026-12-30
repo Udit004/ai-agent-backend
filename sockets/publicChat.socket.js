@@ -7,54 +7,80 @@ import {
   mapPritikaPortfolioError,
 } from "../ai/services/public.service.js";
 import { conversationManager } from "../ai/memory/conversationMemory.js";
+import { validateChatPayload } from "../controllers/public.controller.js";
 import { socketConnectionsActive, socketMessagesTotal } from "../observability/metrics.js";
 
-const MAX_MESSAGE_LENGTH = 2000;
+const SOCKET_RATE_WINDOW_MS = 60 * 1000;
+const SOCKET_RATE_MAX_MESSAGES = 20;
 
 function registerPortfolioChatNamespace(namespace, { sessionPrefix, streamChat, mapError, logType }) {
   namespace.on("connection", (socket) => {
     socketConnectionsActive.inc();
+    const activeRequests = new Set();
+    let windowStart = Date.now();
+    let messageCount = 0;
+
     socket.on("disconnect", () => {
       socketConnectionsActive.dec();
+      for (const controller of activeRequests) {
+        controller.abort(new Error("Client disconnected"));
+      }
+      activeRequests.clear();
       conversationManager.clearHistory(`${sessionPrefix}:${socket.id}`).catch(() => {});
     });
 
     socket.on("chat:message", async (payload = {}) => {
-      const requestId = payload.requestId || crypto.randomUUID();
-      const message = payload.message;
+      const requestId =
+        typeof payload?.requestId === "string" ? payload.requestId : crypto.randomUUID();
 
-      if (!message || typeof message !== "string" || message.trim().length === 0) {
-        socketMessagesTotal.inc({ status: "invalid" });
+      const now = Date.now();
+      if (now - windowStart > SOCKET_RATE_WINDOW_MS) {
+        windowStart = now;
+        messageCount = 0;
+      }
+      messageCount += 1;
+      if (messageCount > SOCKET_RATE_MAX_MESSAGES) {
+        socketMessagesTotal.inc({ status: "rate_limited" });
         socket.emit("chat:error", {
           requestId,
-          error: "Message is required",
-          response: "Please provide a message to chat with me!",
+          error: "Too many requests",
+          response: "You are sending messages too quickly. Please wait a moment and try again.",
         });
         return;
       }
 
-      if (message.length > MAX_MESSAGE_LENGTH) {
+      const validation = validateChatPayload(payload);
+      if (!validation.valid) {
         socketMessagesTotal.inc({ status: "invalid" });
         socket.emit("chat:error", {
           requestId,
-          error: "Message too long",
-          response: "Your message is too long. Please keep it under 2000 characters.",
+          error: validation.error,
+          response: validation.response,
         });
         return;
       }
 
       const startNs = process.hrtime.bigint();
-      const sessionId = payload.sessionId || socket.id;
+      const sessionId = validation.sessionId || socket.id;
+      const abortController = new AbortController();
+      activeRequests.add(abortController);
       socket.emit("chat:start", { requestId });
 
       try {
         const fullResponse = await streamChat(
-          message,
+          validation.message,
           (chunk) => {
-            socket.emit("chat:chunk", { requestId, chunk });
+            if (!abortController.signal.aborted) {
+              socket.emit("chat:chunk", { requestId, chunk });
+            }
           },
-          sessionId
+          sessionId,
+          { abortSignal: abortController.signal }
         );
+
+        if (abortController.signal.aborted) {
+          return;
+        }
 
         socketMessagesTotal.inc({ status: "ok" });
         socket.emit("chat:done", { requestId, response: fullResponse });
@@ -71,6 +97,9 @@ function registerPortfolioChatNamespace(namespace, { sessionPrefix, streamChat, 
           })
         );
       } catch (error) {
+        if (abortController.signal.aborted) {
+          return;
+        }
         socketMessagesTotal.inc({ status: "error" });
         console.error(`${logType} error:`, error);
         socket.emit("chat:error", {
@@ -78,6 +107,8 @@ function registerPortfolioChatNamespace(namespace, { sessionPrefix, streamChat, 
           error: "Stream failed",
           response: mapError(error),
         });
+      } finally {
+        activeRequests.delete(abortController);
       }
     });
   });
